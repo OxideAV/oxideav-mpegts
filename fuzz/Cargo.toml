@@ -45,7 +45,7 @@ cargo-fuzz = true
 # payload / keyframe sequence).
 [dependencies]
 libfuzzer-sys = "0.4"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-mpegts]
 path = ".."
