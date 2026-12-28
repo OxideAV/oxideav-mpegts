@@ -9,6 +9,14 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ## [Unreleased]
 
+## [0.1.0](https://github.com/OxideAV/oxideav-mpegts/compare/v0.0.6...v0.1.0) - 2026-12-28
+
+### Changed
+
+- First 0.1 release: the demuxer and the muxer both hold against the
+  black-box matrix, so the crate leaves the 0.0 line and follows
+  semantic versioning from here. No API change from 0.0.6.
+
 ## [0.0.6](https://github.com/OxideAV/oxideav-mpegts/compare/v0.0.5...v0.0.6) - 2026-12-27
 
 ### Other
