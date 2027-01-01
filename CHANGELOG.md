@@ -9,6 +9,12 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/OxideAV/oxideav-mpegts/compare/v0.1.0...v0.1.1) - 2027-01-01
+
+### Fixed
+
+- preserve fractional ticks between DVD LPCM timestamps
+
 ## [0.1.0](https://github.com/OxideAV/oxideav-mpegts/compare/v0.0.6...v0.1.0) - 2026-12-28
 
 ### Changed
