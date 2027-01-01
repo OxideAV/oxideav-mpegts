@@ -154,6 +154,10 @@ fn cases() -> Vec<Case> {
         case("svcd.mpg", "va", "-c:v mpeg2video -g 12 -bf 2 -s 480x576 -c:a mp2 -f svcd"),
         case("h264_ac3.vob", "va", "-c:v libx264 -g 12 -c:a ac3 -f vob"),
         Case {
+            name: "lpcm_stereo.vob", inputs: "va", args: "-c:v mpeg2video -g 12 -c:a pcm_s16be -ac 2 -f vob",
+            expect: Expect::DemuxOnly("headerless samples use a different framing in transport streams"),
+        },
+        Case {
             name: "lpcm.vob", inputs: "va", args: "-c:v mpeg2video -g 12 -c:a pcm_s16be -f vob",
             expect: Expect::DemuxOnly(
                 "program-stream LPCM leaves as headerless samples; the transport-stream \
@@ -245,7 +249,12 @@ struct Track {
 
 /// The black-box reader's view of a file, plus what it wrote to stderr.
 fn reader_view(path: &Path) -> (Vec<Track>, String) {
+    probe_tracks(path, &[])
+}
+
+fn probe_tracks(path: &Path, options: &[&str]) -> (Vec<Track>, String) {
     let out = Command::new("ffprobe")
+        .args(options)
         .args(["-v", "error", "-show_data_hash", "adler32", "-show_entries"])
         .arg(
             "packet=stream_index,pts,dts,flags,size,data_hash:\
@@ -421,10 +430,7 @@ fn compare_rows(
             continue;
         }
         let mut what = Vec::new();
-        // DVD LPCM: the reader keeps three header bytes with each
-        // packet, this crate hands out the samples.
-        let dvd_lpcm = codec == "pcm_dvd" && t.size == o.size + 3;
-        if !dvd_lpcm && (t.size != o.size || t.hash != o.hash) {
+        if t.size != o.size || t.hash != o.hash {
             what.push("payload");
         }
         if t.key != o.key {
@@ -459,6 +465,63 @@ fn compare_rows(
         problems.push(format!("{label}: {bad} packets differ"));
     }
     problems
+}
+
+/// Compare the actual DVD PCM bytes and the timestamps coded in the
+/// PES headers. ffprobe normally invents missing timestamps from its
+/// own decoder frame sizes. Those vary with the build and can exclude
+/// partial groups of samples. For the missing stamps use the exact
+/// elapsed PCM time from the last PES anchor, rounded to 90 kHz.
+fn dvd_pcm_rows(path: &Path, track: &Track) -> Vec<Row> {
+    let (tracks, _) = probe_tracks(path, &["-fflags", "+nofillin"]);
+    let mut rows = tracks.into_iter().find(|t| t.id == track.id).unwrap().rows;
+    assert_eq!(rows.len(), track.rows.len());
+    let copied = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:i:{}", track.id),
+            "-c",
+            "copy",
+            "-f",
+            "data",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    let mut data = copied.stdout.as_slice();
+    let rate = i64::from(track.sample_rate.unwrap()) * i64::from(track.channels.unwrap()) * 2;
+    let mut anchor = None;
+    let mut bytes = 0;
+    for (row, filled) in rows.iter_mut().zip(&track.rows) {
+        assert_eq!(row.size, filled.size);
+        // nofillin also suppresses the reader’s audio key flags.
+        row.key = filled.key;
+        let (packet, tail) = data.split_at(row.size);
+        data = tail;
+        assert_eq!(adler32(packet), filled.hash);
+        // The reader retains a three-byte DVD audio header. Our
+        // packet starts at the first PCM sample.
+        row.size = packet.len() - 3;
+        row.hash = adler32(&packet[3..]);
+        if let Some(t) = row.pts {
+            assert_eq!(Some(t), filled.pts);
+            anchor = Some(t);
+            bytes = 0;
+        } else {
+            row.pts = anchor.map(|t| t + (bytes * 90_000 + rate / 2) / rate);
+        }
+        row.dts = row.dts.or(row.pts);
+        bytes += row.size as i64;
+    }
+    assert!(data.is_empty());
+    rows
 }
 
 /// Foreign → ours.
@@ -518,11 +581,18 @@ fn compare_demux(path: &Path) -> Vec<String> {
                 r.pts = r.pts.or(t.pts);
             }
         }
+        let pcm;
+        let expected = if t.codec == "pcm_dvd" {
+            pcm = dvd_pcm_rows(path, t);
+            &pcm
+        } else {
+            &t.rows
+        };
         problems.extend(compare_rows(
             &label,
             &t.codec,
             t.sample_rate,
-            &t.rows,
+            expected,
             &ours_rows,
         ));
     }

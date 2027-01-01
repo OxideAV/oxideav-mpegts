@@ -131,6 +131,9 @@ struct EsState {
     /// codes none (the samples are contiguous).
     pcm_rate: Option<i64>,
     pcm_next: Option<i64>,
+    /// Fractional 90 kHz ticks (denominator `pcm_rate`), with half
+    /// a tick added at each anchor for rounding to nearest.
+    pcm_remainder: i64,
 }
 
 /// MPEG-2 program stream demuxer.
@@ -413,6 +416,7 @@ impl MpegPsDemuxer {
                 dts: NearestEpochUnwrap::default(),
                 pcm_rate,
                 pcm_next: None,
+                pcm_remainder: 0,
             });
         }
         Ok(())
@@ -494,10 +498,19 @@ impl MpegPsDemuxer {
                 // picture boundaries.
                 let key =
                     self.streams[idx as usize].params.media_type != oxideav_core::MediaType::Video;
-                let pts = pts.or(st.pcm_next);
-                if let (Some(t), Some(rate)) = (pts, st.pcm_rate) {
-                    st.pcm_next = Some(t.saturating_add(payload.len() as i64 * 90_000 / rate));
+                let packet_pts = pts.or(st.pcm_next);
+                // Missing timestamps on consecutive LPCM packets follow
+                // the total byte count since the last coded timestamp.
+                // Rounding each PES duration separately drifts over time.
+                if let (Some(t), Some(rate)) = (packet_pts, st.pcm_rate) {
+                    if pts.is_some() {
+                        st.pcm_remainder = rate / 2;
+                    }
+                    let ticks = payload.len() as i64 * 90_000 + st.pcm_remainder;
+                    st.pcm_remainder = ticks % rate;
+                    st.pcm_next = Some(t.saturating_add(ticks / rate));
                 }
+                let pts = packet_pts;
                 let mut p = Packet::new(idx, tb, payload.to_vec()).with_keyframe(key);
                 if let Some(t) = pts {
                     p = p.with_pts(t);
@@ -610,6 +623,7 @@ impl MpegPsDemuxer {
             st.pts.seed(near);
             st.dts.seed(near);
             st.pcm_next = None;
+            st.pcm_remainder = 0;
         }
         Ok(())
     }
@@ -1603,6 +1617,33 @@ mod tests {
         for (k, p) in c.iter().enumerate() {
             assert_eq!(p.data, ac3_frame(k as u8));
             assert_eq!(p.pts, Some(9000 + k as i64 * 2880));
+        }
+    }
+
+    #[test]
+    fn dvd_pcm_uses_one_clock_for_unstamped_packets_until_the_next_pts() {
+        let mut ps = pack_header(0);
+        for i in 0..32 {
+            // Two 48 kHz mono samples per packet (3.75 ticks).
+            let pts = match i {
+                0 => Some(90_000),
+                17 => Some(180_000),
+                _ => None,
+            };
+            ps.extend(pes(0xbd, pts, &[0xa0, 1, 0, 4, 0, 0, 0x80, 1, 2, 3, 4]));
+        }
+        ps.extend([0, 0, 1, 0xb9]);
+        let mut d = MpegPsDemuxer::new(Box::new(Cursor::new(ps))).unwrap();
+        for i in 0..32 {
+            let p = d.next_packet().unwrap();
+            let (anchor, packets) = if i < 17 {
+                (90_000, i)
+            } else {
+                (180_000, i - 17)
+            };
+            let stamp = anchor + (15 * packets + 2) / 4;
+            assert_eq!((p.pts, p.dts), (Some(stamp), Some(stamp)));
+            assert_eq!(p.data, [1, 2, 3, 4]);
         }
     }
 
